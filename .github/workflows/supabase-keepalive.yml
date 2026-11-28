@@ -1,0 +1,67 @@
+# Keeps the Supabase projects from pausing. On the free plan a project with no
+# activity for 7 days is paused, and its app stops working until someone
+# restores it in the dashboard. This reads one row from each project once a
+# day, a real query through the API, which counts as activity.
+#
+# It lives in this public repository because Actions minutes are free here;
+# in the private MoneyPool repo the monthly minutes ran out and runs stopped.
+#
+# The URLs and anon keys below are the public ones the apps ship with, so they
+# are not secrets: row-level security still applies, and each table read here
+# is readable by anyone (moneypool: app_versions, migration 0028;
+# arabic-fishing-log: the one-row keepalive table).
+#
+# To add a project, add a line to PROJECTS: name, URL, anon key, table.
+#
+# GitHub disables scheduled workflows in a public repository after 60 days
+# with no activity. The second step re-enables this workflow on every run,
+# which resets that timer.
+#
+# A failed run means a project may be paused or unreachable: GitHub emails
+# the repository owner, and the run log says what came back.
+name: Supabase keepalive
+
+on:
+  schedule:
+    - cron: '17 6 * * *' # every day, 06:17 UTC (08:17 Cairo)
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read one row from each database
+        env:
+          PROJECTS: |
+            moneypool https://kpybgywbysqzmddeynol.supabase.co eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtweWJneXdieXNxem1kZGV5bm9sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTIxMDA5MDUsImV4cCI6MjEwNzY3NjkwNX0.GFKt5q1-1QODtf_oOPy0P6ak11EGfTkBuZrm3SsHMYw app_versions
+            arabic-fishing-log https://iyjgnlxaiezfytyujklw.supabase.co eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml5amdubHhhaWV6Znl0eXVqa2x3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE5ODU2NTAsImV4cCI6MjEwNzU2MTY1MH0.hom36_maoOHRqBv29CUmwgTLewDYWwvpw5Irg1vUiW0 keepalive
+        run: |
+          failed=0
+          while read -r name url key table; do
+            [ -z "$name" ] && continue
+            status=$(curl --silent --show-error --retry 3 --retry-delay 20 --max-time 30 \
+              --output response.json --write-out '%{http_code}' \
+              --header "apikey: $key" \
+              --header "Authorization: Bearer $key" \
+              "$url/rest/v1/$table?select=*&limit=1") || status="000"
+            echo "$name: HTTP $status"
+            cat response.json 2>/dev/null; echo
+            if [ "$status" != "200" ]; then
+              echo "::error::$name answered $status. The project may be paused: restore it in the Supabase dashboard."
+              failed=1
+            fi
+          done <<< "$PROJECTS"
+          exit $failed
+
+      - name: Keep this scheduled workflow enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PUT \
+            "repos/${{ github.repository }}/actions/workflows/supabase-keepalive.yml/enable"
+          echo "Workflow re-enabled; the 60-day inactivity timer is reset."
