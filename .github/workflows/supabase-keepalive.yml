@@ -1,17 +1,23 @@
 # Keeps the Supabase projects from pausing. On the free plan a project with no
 # activity for 7 days is paused, and its app stops working until someone
-# restores it in the dashboard. This reads one row from each project once a
-# day, a real query through the API, which counts as activity.
+# restores it in the dashboard. Every 6 hours this writes a timestamp to the
+# one-row keepalive table in each project, then reads it back.
+#
+# A single daily read was not enough: on 22 Dec 2026 Supabase warned that
+# moneypool had "not seen sufficient activity" while that read still ran
+# every day. A write is a real database transaction, and four a day keep the
+# activity steady even when GitHub delays or skips a scheduled run.
 #
 # It lives in this public repository because Actions minutes are free here;
 # in the private MoneyPool repo the monthly minutes ran out and runs stopped.
 #
 # The URLs and anon keys below are the public ones the apps ship with, so they
-# are not secrets: row-level security still applies, and each table read here
-# is readable by anyone (moneypool: app_versions, migration 0028;
-# arabic-fishing-log: the one-row keepalive table).
+# are not secrets: row-level security still applies. In each project the anon
+# role can read public.keepalive and update only its pinged_at column, on its
+# single row (moneypool: migration 0031_keepalive).
 #
-# To add a project, add a line to PROJECTS: name, URL, anon key, table.
+# To add a project, create the same keepalive table there and add a line to
+# PROJECTS: name, URL, anon key.
 #
 # GitHub disables scheduled workflows in a public repository after 60 days
 # with no activity. The second step re-enables this workflow on every run,
@@ -23,7 +29,7 @@ name: Supabase keepalive
 
 on:
   schedule:
-    - cron: '17 6 * * *' # every day, 06:17 UTC (08:17 Cairo)
+    - cron: '17 */6 * * *' # every 6 hours, at minute 17 (UTC)
   workflow_dispatch: {}
 
 permissions:
@@ -34,24 +40,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Read one row from each database
+      - name: Write and read the keepalive row in each database
         env:
           PROJECTS: |
-            moneypool https://kpybgywbysqzmddeynol.supabase.co eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtweWJneXdieXNxem1kZGV5bm9sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTIxMDA5MDUsImV4cCI6MjEwNzY3NjkwNX0.GFKt5q1-1QODtf_oOPy0P6ak11EGfTkBuZrm3SsHMYw app_versions
-            arabic-fishing-log https://iyjgnlxaiezfytyujklw.supabase.co eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml5amdubHhhaWV6Znl0eXVqa2x3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE5ODU2NTAsImV4cCI6MjEwNzU2MTY1MH0.hom36_maoOHRqBv29CUmwgTLewDYWwvpw5Irg1vUiW0 keepalive
+            moneypool https://kpybgywbysqzmddeynol.supabase.co eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtweWJneXdieXNxem1kZGV5bm9sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTIxMDA5MDUsImV4cCI6MjEwNzY3NjkwNX0.GFKt5q1-1QODtf_oOPy0P6ak11EGfTkBuZrm3SsHMYw
+            arabic-fishing-log https://iyjgnlxaiezfytyujklw.supabase.co eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml5amdubHhhaWV6Znl0eXVqa2x3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE5ODU2NTAsImV4cCI6MjEwNzU2MTY1MH0.hom36_maoOHRqBv29CUmwgTLewDYWwvpw5Irg1vUiW0
         run: |
           failed=0
-          while read -r name url key table; do
+          while read -r name url key; do
             [ -z "$name" ] && continue
+            now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             status=$(curl --silent --show-error --retry 3 --retry-delay 20 --max-time 30 \
-              --output response.json --write-out '%{http_code}' \
+              --request PATCH --output response.json --write-out '%{http_code}' \
               --header "apikey: $key" \
               --header "Authorization: Bearer $key" \
-              "$url/rest/v1/$table?select=*&limit=1") || status="000"
+              --header "Content-Type: application/json" \
+              --header "Prefer: return=representation" \
+              --data "{\"pinged_at\":\"$now\"}" \
+              "$url/rest/v1/keepalive?id=eq.1") || status="000"
             echo "$name: HTTP $status"
             cat response.json 2>/dev/null; echo
-            if [ "$status" != "200" ]; then
-              echo "::error::$name answered $status. The project may be paused: restore it in the Supabase dashboard."
+            if [ "$status" != "200" ] || ! grep -q "${now%Z}" response.json; then
+              echo "::error::$name answered $status without the new timestamp. The project may be paused: restore it in the Supabase dashboard."
               failed=1
             fi
           done <<< "$PROJECTS"
